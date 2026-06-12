@@ -17,6 +17,8 @@ pub use vote::*;
 
 use pinocchio::program_error::ProgramError;
 
+#[cfg_attr(feature = "testing", derive(litesvm_pinocchio::Discriminator))]
+#[repr(u8)]
 pub enum MultisigInstructions {
     InitMultisig = 0,
     UpdateMultisig = 1,

@@ -1,445 +1,181 @@
-use pinocchio_multisig::{
-    helper::StateDefinition,
-    state::{ProposalState, ProposalType},
-};
-use {solana_keypair::Keypair, solana_signer::Signer};
+//! Vote: first votes, vote changes, and the voter roster.
+//!
+//! The proposal account holds packed counters (`yes_votes` / `no_votes`) plus
+//! a roster of 32-byte voter pubkeys appended after the header; a changed
+//! vote must move the counter without duplicating the voter.
+
+use litesvm_utils::{Keypair, LiteSvmBackend, Pubkey, Report, Signer, TestSVM};
+use pinocchio_multisig::state::ProposalType;
 
 mod common;
+use common::*;
 
-#[test]
-pub fn test_first_vote_yes() {
-    let (mut svm, fee_payer, second_admin, program_id) = common::setup_svm_and_program();
+/// The standing cast for every vote scenario: a multisig of two admins
+/// (threshold 2) with one live proposal created by Admin:1.
+struct VoteWorld {
+    world: MultisigWorld,
+    admin_1: Keypair,
+    admin_2: Keypair,
+    proposal: Pubkey,
+    proposal_bump: u8,
+}
 
-    let third_admin = Keypair::new();
-    svm.airdrop(&third_admin.pubkey(), 100000000).unwrap();
-    let admins = vec![second_admin.pubkey(), third_admin.pubkey()];
-
-    let (pda_multisig, multisig_bump) =
-        common::create_multisig(&mut svm, &fee_payer, program_id, admins);
-
-    let (pda_proposal, proposal_bump) = common::create_proposal(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        ProposalType::Cpi,
-    );
-
-    // First vote: Yes
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        1,
-    );
-
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 1);
-    assert_eq!(proposal_state.no_votes, 0);
-
-    let proposal_votes_data = &proposal_data[ProposalState::LEN..];
-    let proposal_votes = proposal_votes_data.chunks_exact(32).collect::<Vec<&[u8]>>();
-    assert_eq!(proposal_votes.len(), 1);
-    assert_eq!(proposal_votes[0], second_admin.pubkey().as_ref());
+fn vote_world(svm: &mut LiteSvmBackend) -> VoteWorld {
+    let world = multisig_world(svm, 0);
+    let admin_1 = svm.actor("Admin:1", FUND);
+    let admin_2 = svm.actor("Admin:2", FUND);
+    init_multisig(svm, &world, 2, &[admin_1.pubkey(), admin_2.pubkey()], &[]);
+    let (proposal, proposal_bump) =
+        create_proposal(svm, &world, &admin_1, 0, ProposalType::Cpi as u8);
+    VoteWorld { world, admin_1, admin_2, proposal, proposal_bump }
 }
 
 #[test]
-pub fn test_first_vote_no() {
-    let (mut svm, fee_payer, second_admin, program_id) = common::setup_svm_and_program();
-
-    let third_admin = Keypair::new();
-    svm.airdrop(&third_admin.pubkey(), 100000000).unwrap();
-    let admins = vec![second_admin.pubkey(), third_admin.pubkey()];
-    let (pda_multisig, multisig_bump) =
-        common::create_multisig(&mut svm, &fee_payer, program_id, admins);
-
-    let (pda_proposal, proposal_bump) = common::create_proposal(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        ProposalType::Cpi,
+fn test_first_vote_yes() {
+    let mut md = Report::new(
+        "Vote: first yes vote",
+        "A first vote increments the matching counter and appends the voter \
+         to the roster after the proposal header.",
     );
 
-    // First vote: No
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        0,
-    );
+    let mut svm = backend();
+    let w = vote_world(&mut svm);
 
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 0);
-    assert_eq!(proposal_state.no_votes, 1);
+    md.step("Action: Admin:1 votes yes");
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 1);
 
-    let proposal_votes_data = &proposal_data[ProposalState::LEN..];
-    let proposal_votes = proposal_votes_data.chunks_exact(32).collect::<Vec<&[u8]>>();
-    assert_eq!(proposal_votes.len(), 1);
-    assert_eq!(proposal_votes[0], second_admin.pubkey().as_ref());
+    md.step("After: counters and roster");
+    let state = proposal_state(&svm, &w.proposal);
+    md.check("yes_votes", 1u8, state.yes_votes);
+    md.check("no_votes", 0u8, state.no_votes);
+
+    let voters = proposal_voters(&svm, &w.proposal);
+    md.check("roster length", 1usize, voters.len());
+    md.check("roster[0] is Admin:1", w.admin_1.pubkey().to_bytes(), voters[0]);
 }
 
 #[test]
-pub fn test_change_vote_from_yes_to_no() {
-    let (mut svm, fee_payer, second_admin, program_id) = common::setup_svm_and_program();
+fn test_first_vote_no() {
+    let mut svm = backend();
+    let w = vote_world(&mut svm);
 
-    let third_admin = Keypair::new();
-    svm.airdrop(&third_admin.pubkey(), 100000000).unwrap();
-    let admins = vec![second_admin.pubkey(), third_admin.pubkey()];
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 0);
 
-    let (pda_multisig, multisig_bump) =
-        common::create_multisig(&mut svm, &fee_payer, program_id, admins);
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!(state.yes_votes, 0);
+    assert_eq!(state.no_votes, 1);
 
-    let (pda_proposal, proposal_bump) = common::create_proposal(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        ProposalType::Cpi,
-    );
-
-    // First vote: Yes
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        1,
-    );
-
-    // Change vote: Yes to No
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        0,
-    );
-
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 0);
-    assert_eq!(proposal_state.no_votes, 1);
-
-    let proposal_votes_data = &proposal_data[ProposalState::LEN..];
-    let proposal_votes = proposal_votes_data.chunks_exact(32).collect::<Vec<&[u8]>>();
-    assert_eq!(proposal_votes.len(), 1);
-    assert_eq!(proposal_votes[0], second_admin.pubkey().as_ref());
+    let voters = proposal_voters(&svm, &w.proposal);
+    assert_eq!(voters.len(), 1);
+    assert_eq!(voters[0], w.admin_1.pubkey().to_bytes());
 }
 
 #[test]
-pub fn test_change_vote_from_no_to_yes() {
-    let (mut svm, fee_payer, second_admin, program_id) = common::setup_svm_and_program();
+fn test_change_vote_from_yes_to_no() {
+    let mut svm = backend();
+    let w = vote_world(&mut svm);
 
-    let third_admin = Keypair::new();
-    svm.airdrop(&third_admin.pubkey(), 100000000).unwrap();
-    let admins = vec![second_admin.pubkey(), third_admin.pubkey()];
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 1);
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 0);
 
-    let (pda_multisig, multisig_bump) =
-        common::create_multisig(&mut svm, &fee_payer, program_id, admins);
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!(state.yes_votes, 0);
+    assert_eq!(state.no_votes, 1);
 
-    let (pda_proposal, proposal_bump) = common::create_proposal(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        ProposalType::Cpi,
-    );
-
-    // First vote: No
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        0,
-    );
-
-    // Change vote: No to Yes
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        1,
-    );
-
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 1);
-    assert_eq!(proposal_state.no_votes, 0);
-
-    let proposal_votes_data = &proposal_data[ProposalState::LEN..];
-    let proposal_votes = proposal_votes_data.chunks_exact(32).collect::<Vec<&[u8]>>();
-    assert_eq!(proposal_votes.len(), 1);
-    assert_eq!(proposal_votes[0], second_admin.pubkey().as_ref());
+    // A changed vote must not duplicate the voter.
+    let voters = proposal_voters(&svm, &w.proposal);
+    assert_eq!(voters.len(), 1);
+    assert_eq!(voters[0], w.admin_1.pubkey().to_bytes());
 }
 
 #[test]
-pub fn test_multiple_votes_yes_then_no() {
-    let (mut svm, fee_payer, second_admin, program_id) = common::setup_svm_and_program();
+fn test_change_vote_from_no_to_yes() {
+    let mut svm = backend();
+    let w = vote_world(&mut svm);
 
-    let third_admin = Keypair::new();
-    svm.airdrop(&third_admin.pubkey(), 100000000).unwrap();
-    let admins = vec![second_admin.pubkey(), third_admin.pubkey()];
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 0);
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 1);
 
-    let (pda_multisig, multisig_bump) =
-        common::create_multisig(&mut svm, &fee_payer, program_id, admins);
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!(state.yes_votes, 1);
+    assert_eq!(state.no_votes, 0);
 
-    let (pda_proposal, proposal_bump) = common::create_proposal(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        ProposalType::Cpi,
-    );
-
-    // Vote Yes multiple times (should change to No after first)
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        1,
-    );
-    println!("Voted Yes by second admin");
-
-    common::vote(
-        &mut svm,
-        &third_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        1,
-    );
-
-    println!("Voted Yes by third admin");
-
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 2);
-    assert_eq!(proposal_state.no_votes, 0);
-
-    svm.warp_to_slot(1);
-
-    // Try to vote Yes again (should change to No)
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        0,
-    );
-
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 1);
-    assert_eq!(proposal_state.no_votes, 1);
-
-    let proposal_votes_data = &proposal_data[ProposalState::LEN..];
-    let proposal_votes = proposal_votes_data.chunks_exact(32).collect::<Vec<&[u8]>>();
-    assert_eq!(proposal_votes.len(), 2);
-    assert_eq!(proposal_votes[0], third_admin.pubkey().as_ref());
-    assert_eq!(proposal_votes[1], second_admin.pubkey().as_ref());
+    let voters = proposal_voters(&svm, &w.proposal);
+    assert_eq!(voters.len(), 1);
+    assert_eq!(voters[0], w.admin_1.pubkey().to_bytes());
 }
 
 #[test]
-pub fn test_multiple_votes_no_then_yes() {
-    let (mut svm, fee_payer, second_admin, program_id) = common::setup_svm_and_program();
+fn test_multiple_votes_yes_then_no() {
+    let mut svm = backend();
+    let w = vote_world(&mut svm);
 
-    let third_admin = Keypair::new();
-    svm.airdrop(&third_admin.pubkey(), 100000000).unwrap();
-    let admins = vec![second_admin.pubkey(), third_admin.pubkey()];
-    let (pda_multisig, multisig_bump) =
-        common::create_multisig(&mut svm, &fee_payer, program_id, admins);
+    // Both admins vote yes.
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 1);
+    vote(&mut svm, &w.world, &w.admin_2, w.proposal, w.proposal_bump, 1);
 
-    let (pda_proposal, proposal_bump) = common::create_proposal(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        ProposalType::Cpi,
-    );
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!(state.yes_votes, 2);
+    assert_eq!(state.no_votes, 0);
 
-    // Vote No multiple times (should change to Yes after first)
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        0,
-    );
+    // Admin:1 flips to no: counters split, and the changed voter is
+    // re-appended at the roster's end.
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 0);
 
-    common::vote(
-        &mut svm,
-        &third_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        0,
-    );
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!(state.yes_votes, 1);
+    assert_eq!(state.no_votes, 1);
 
-    // Try to vote No again (should change to Yes)
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        1,
-    );
-
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 1);
-    assert_eq!(proposal_state.no_votes, 1);
-
-    let proposal_votes_data = &proposal_data[ProposalState::LEN..];
-    let proposal_votes = proposal_votes_data.chunks_exact(32).collect::<Vec<&[u8]>>();
-    assert_eq!(proposal_votes.len(), 2);
-    assert_eq!(proposal_votes[1], third_admin.pubkey().as_ref());
-    assert_eq!(proposal_votes[0], second_admin.pubkey().as_ref());
+    let voters = proposal_voters(&svm, &w.proposal);
+    assert_eq!(voters.len(), 2);
+    assert_eq!(voters[0], w.admin_2.pubkey().to_bytes());
+    assert_eq!(voters[1], w.admin_1.pubkey().to_bytes());
 }
 
 #[test]
-pub fn test_vote_alternating_pattern() {
-    let (mut svm, fee_payer, second_admin, program_id) = common::setup_svm_and_program();
+fn test_multiple_votes_no_then_yes() {
+    let mut svm = backend();
+    let w = vote_world(&mut svm);
 
-    let third_admin = Keypair::new();
-    svm.airdrop(&third_admin.pubkey(), 100000000).unwrap();
-    let admins = vec![second_admin.pubkey(), third_admin.pubkey()];
+    // Both admins vote no, then Admin:1 flips to yes.
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 0);
+    vote(&mut svm, &w.world, &w.admin_2, w.proposal, w.proposal_bump, 0);
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 1);
 
-    let (pda_multisig, multisig_bump) =
-        common::create_multisig(&mut svm, &fee_payer, program_id, admins);
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!(state.yes_votes, 1);
+    assert_eq!(state.no_votes, 1);
 
-    let (pda_proposal, proposal_bump) = common::create_proposal(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        ProposalType::Cpi,
-    );
+    let voters = proposal_voters(&svm, &w.proposal);
+    assert_eq!(voters.len(), 2);
+    assert_eq!(voters[0], w.admin_1.pubkey().to_bytes());
+    assert_eq!(voters[1], w.admin_2.pubkey().to_bytes());
+}
 
-    // Vote Yes
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        1,
-    );
+#[test]
+fn test_vote_alternating_pattern() {
+    let mut svm = backend();
+    let w = vote_world(&mut svm);
 
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 1);
-    assert_eq!(proposal_state.no_votes, 0);
+    // Admin:1 alternates yes/no/yes/no; each helper send gets a fresh
+    // blockhash, so the identical resends need no special handling.
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 1);
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!((state.yes_votes, state.no_votes), (1, 0));
 
-    // Change to No
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        0,
-    );
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 0);
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!((state.yes_votes, state.no_votes), (0, 1));
 
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 0);
-    assert_eq!(proposal_state.no_votes, 1);
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 1);
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!((state.yes_votes, state.no_votes), (1, 0));
 
-    svm.expire_blockhash();
+    vote(&mut svm, &w.world, &w.admin_1, w.proposal, w.proposal_bump, 0);
+    let state = proposal_state(&svm, &w.proposal);
+    assert_eq!((state.yes_votes, state.no_votes), (0, 1));
 
-    // Change back to Yes
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        1,
-    );
-
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 1);
-    assert_eq!(proposal_state.no_votes, 0);
-
-    // Change back to No
-    common::vote(
-        &mut svm,
-        &second_admin,
-        program_id,
-        pda_multisig,
-        multisig_bump,
-        pda_proposal,
-        proposal_bump,
-        0,
-    );
-
-    let proposal_account = svm.get_account(&pda_proposal).unwrap();
-    let proposal_data = &proposal_account.data;
-    let proposal_state = ProposalState::from_bytes(proposal_data).unwrap();
-    assert_eq!(proposal_state.yes_votes, 0);
-    assert_eq!(proposal_state.no_votes, 1);
-
-    let proposal_votes_data = &proposal_data[ProposalState::LEN..];
-    let proposal_votes = proposal_votes_data.chunks_exact(32).collect::<Vec<&[u8]>>();
-    assert_eq!(proposal_votes.len(), 1);
-    assert_eq!(proposal_votes[0], second_admin.pubkey().as_ref());
+    let voters = proposal_voters(&svm, &w.proposal);
+    assert_eq!(voters.len(), 1);
+    assert_eq!(voters[0], w.admin_1.pubkey().to_bytes());
 }
