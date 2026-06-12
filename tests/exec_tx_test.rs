@@ -106,56 +106,84 @@ fn test_execute_transaction_update_member() {
 
 #[test]
 fn test_execute_transaction_update_threshold() {
+    let mut md = Report::new(
+        "ExecuteTransaction: raise the min threshold",
+        "An UpdateMultisig transaction with update_type 1 buffers a new \
+         min_threshold; executing it must write 3 into the config.",
+    );
+
     let mut svm = backend();
     let world = multisig_world(&mut svm, 0);
     let admin_1 = svm.actor("Admin:1", FUND);
     let admin_2 = svm.actor("Admin:2", FUND);
+
+    md.step("Setup: multisig of two admins, threshold 0 (no votes needed to execute)");
     init_multisig(&mut svm, &world, 0, &[admin_1.pubkey(), admin_2.pubkey()], &[]);
 
+    md.step("Action: buffer update_type 1 (min_threshold 3) and execute");
     let (proposal, _) =
         create_proposal(&mut svm, &world, &admin_1, 1, ProposalType::UpdateMultisig as u8);
-    // update_type 1: set min_threshold to 3.
     let buffer = update_multisig_buffer(1, 0, 3);
     let transaction = create_transaction(&mut svm, &world.payer, 0, 10, &buffer);
     execute_transaction(&mut svm, &world, proposal, transaction);
 
-    assert_eq!(multisig_state(&svm, &world).min_threshold, 3);
+    md.step("After: the config records the new threshold");
+    md.check("min_threshold", 3u8, multisig_state(&svm, &world).min_threshold);
 }
 
 #[test]
 fn test_execute_transaction_update_spending_limit() {
+    let mut md = Report::new(
+        "ExecuteTransaction: set the spending limit",
+        "An UpdateMultisig transaction with update_type 2 buffers a spending \
+         limit of 1 SOL; executing it must write the limit into the config.",
+    );
+
     let mut svm = backend();
     let world = multisig_world(&mut svm, 0);
     let admin_1 = svm.actor("Admin:1", FUND);
     let admin_2 = svm.actor("Admin:2", FUND);
+
+    md.step("Setup: multisig of two admins, threshold 0 (no votes needed to execute)");
     init_multisig(&mut svm, &world, 0, &[admin_1.pubkey(), admin_2.pubkey()], &[]);
 
+    md.step("Action: buffer update_type 2 (spending limit 1 SOL) and execute");
     let (proposal, _) =
         create_proposal(&mut svm, &world, &admin_1, 2, ProposalType::UpdateMultisig as u8);
-    // update_type 2: set the spending limit to 1 SOL.
     let buffer = update_multisig_buffer(2, 1_000_000_000, 0);
     let transaction = create_transaction(&mut svm, &world.payer, 0, 20, &buffer);
     execute_transaction(&mut svm, &world, proposal, transaction);
 
-    assert_eq!(multisig_state(&svm, &world).spending_limit, 1_000_000_000);
+    md.step("After: the config records the new limit");
+    md.check("spending_limit", 1_000_000_000u64, multisig_state(&svm, &world).spending_limit);
 }
 
 #[test]
 fn test_execute_transaction_update_stale_transaction_index() {
+    let mut md = Report::new(
+        "ExecuteTransaction: set the stale transaction index",
+        "An UpdateMultisig transaction with update_type 3 buffers a stale \
+         transaction index of 100; executing it must write the index into \
+         the config.",
+    );
+
     let mut svm = backend();
     let world = multisig_world(&mut svm, 0);
     let admin_1 = svm.actor("Admin:1", FUND);
     let admin_2 = svm.actor("Admin:2", FUND);
+
+    md.step("Setup: multisig of two admins, threshold 0 (no votes needed to execute)");
     init_multisig(&mut svm, &world, 0, &[admin_1.pubkey(), admin_2.pubkey()], &[]);
 
+    md.step("Action: buffer update_type 3 (stale index 100) and execute");
     let (proposal, _) =
         create_proposal(&mut svm, &world, &admin_1, 3, ProposalType::UpdateMultisig as u8);
-    // update_type 3: set the stale transaction index to 100.
     let buffer = update_multisig_buffer(3, 100, 0);
     let transaction = create_transaction(&mut svm, &world.payer, 0, 30, &buffer);
     execute_transaction(&mut svm, &world, proposal, transaction);
 
-    assert_eq!(multisig_state(&svm, &world).stale_transaction_index, 100);
+    md.step("After: the config records the new stale index");
+    md.check("stale_transaction_index", 100u64, multisig_state(&svm, &world).stale_transaction_index);
 }
 
 #[test]

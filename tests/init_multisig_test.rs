@@ -1,7 +1,7 @@
 //! InitMultisig: the happy paths (no members, mixed roles, all admins) and
 //! the two rejections (more admins than members, double init).
 
-use litesvm_utils::{Report, Signer, TestSVM};
+use litesvm_utils::{MarkdownBlock, Report, Signer, TestSVM};
 
 mod common;
 use common::*;
@@ -66,38 +66,75 @@ fn test_init_multisig_with_members() {
 
 #[test]
 fn test_init_multisig_all_admins() {
+    let mut md = Report::new(
+        "InitMultisig: every member is an admin",
+        "A roster of two admins and no normal members: the member counter and \
+         the admin counter must agree.",
+    );
+
     let mut svm = backend();
     let world = multisig_world(&mut svm, 2);
     let admin_1 = svm.actor("Admin:1", FUND);
     let admin_2 = svm.actor("Admin:2", FUND);
 
+    md.step("Action: initialize with admins [Admin:1, Admin:2] and no normal members");
     init_multisig(&mut svm, &world, 2, &[admin_1.pubkey(), admin_2.pubkey()], &[]);
 
+    md.step("After: both counters read 2");
     let state = multisig_state(&svm, &world);
-    assert_eq!(state.num_members, 2);
-    assert_eq!(state.admin_counter, 2);
-    assert_eq!(state.min_threshold, 2);
-    assert_eq!(state.max_expiry, MAX_EXPIRY);
+    md.check("num_members", 2u8, state.num_members);
+    md.check("admin_counter", 2u8, state.admin_counter);
+    md.check("min_threshold", 2u8, state.min_threshold);
+    md.check("max_expiry", MAX_EXPIRY, state.max_expiry);
 }
 
 #[test]
 fn test_init_multisig_invalid_data() {
+    let mut md = Report::new(
+        "InitMultisig: more admins than members is rejected",
+        "num_admins and num_members travel together in the data; a config \
+         claiming 2 admins out of 1 member is internally inconsistent and the \
+         program must refuse to create anything from it.",
+    );
+
     let mut svm = backend();
     let world = multisig_world(&mut svm, 4);
 
-    // num_admins (2) > num_members (1): the program must reject the config.
+    md.step("Action: init claiming num_members 1 but num_admins 2 → must fail");
     let ix = init_multisig_ix(&world, 2, 1, 2, &[]);
-    send_err(&mut svm, ix, &[&world.payer]);
+    let rejection = send_err(&mut svm, ix, &[&world.payer]);
+    md.block(
+        "rejection",
+        MarkdownBlock::Fenced { lang: "console".into(), body: rejection },
+    );
+
+    md.step("After: no multisig account was created");
+    md.check("multisig account exists", false, svm.get_account(&world.multisig).is_some());
 }
 
 #[test]
 fn test_init_multisig_account_already_initialized() {
+    let mut md = Report::new(
+        "InitMultisig: double init is rejected",
+        "The multisig PDA is created exactly once; replaying the identical \
+         init against the now-existing account must fail and leave the \
+         original config untouched.",
+    );
+
     let mut svm = backend();
     let world = multisig_world(&mut svm, 5);
 
+    md.step("Setup: the first init succeeds (min_threshold 1, no members)");
     let ix = init_multisig_ix(&world, 1, 0, 0, &[]);
     send_ok(&mut svm, ix.clone(), &[&world.payer]);
 
-    // Same PDA, second init: must fail.
-    send_err(&mut svm, ix, &[&world.payer]);
+    md.step("Action: the identical init against the same PDA → must fail");
+    let rejection = send_err(&mut svm, ix, &[&world.payer]);
+    md.block(
+        "rejection",
+        MarkdownBlock::Fenced { lang: "console".into(), body: rejection },
+    );
+
+    md.step("After: the original config is intact");
+    md.check("min_threshold", 1u8, multisig_state(&svm, &world).min_threshold);
 }
