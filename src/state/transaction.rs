@@ -130,10 +130,6 @@ impl TransactionState {
         let proposal_state = ProposalState::from_account_info(proposal_acc)?;
         let transaction_state = Self::from_account_info(transaction_acc)?;
 
-        if proposal_state.status != ProposalStatus::Succeeded {
-            return Err(ProgramError::InvalidAccountData);
-        }
-
         let (cpi_program_id, cpi_data_slice) = transaction_state.deserialize_instruction()?;
 
         match tx_type {
