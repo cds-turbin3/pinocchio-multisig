@@ -254,8 +254,21 @@ pub fn execute_transaction_ix(
     transaction: Pubkey,
     extras: &[AccountMeta],
 ) -> Instruction {
+    execute_transaction_ix_as(&world.payer.pubkey(), world, proposal, transaction, extras)
+}
+
+/// ExecuteTransaction with an explicit executor in account slot 0, so a test
+/// can have someone other than the world's payer pull the trigger. The program
+/// only checks that this account signed, never that it is a member or admin.
+pub fn execute_transaction_ix_as(
+    executor: &Pubkey,
+    world: &MultisigWorld,
+    proposal: Pubkey,
+    transaction: Pubkey,
+    extras: &[AccountMeta],
+) -> Instruction {
     let mut accounts = vec![
-        AccountMeta::new(world.payer.pubkey(), true),
+        AccountMeta::new(*executor, true),
         AccountMeta::new(world.multisig, false),
         AccountMeta::new(proposal, false),
         AccountMeta::new(transaction, false),
